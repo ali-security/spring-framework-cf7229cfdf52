@@ -17,6 +17,7 @@
 package org.springframework.messaging.simp.user;
 
 import java.security.Principal;
+import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -25,7 +26,9 @@ import org.springframework.core.testfixture.security.TestPrincipal;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.messaging.simp.SimpMessageType;
+import org.springframework.messaging.simp.broker.DefaultSubscriptionRegistry;
 import org.springframework.messaging.support.MessageBuilder;
+import org.springframework.util.MultiValueMap;
 import org.springframework.util.StringUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -121,6 +124,59 @@ public class DefaultUserDestinationResolverTests {
 
 		Message<?> message = createMessage(SimpMessageType.SUBSCRIBE, user, "123", sourceDestination);
 		assertThatIllegalArgumentException().isThrownBy(() -> this.resolver.resolveDestination(message));
+	}
+
+	@Test
+	public void handleSubscribeWithPatternCharsInSessionId() {
+		TestPrincipal user = new TestPrincipal("joe");
+		String sourceDestination = "/user/queue/foo";
+
+		Message<?> message = createMessage(SimpMessageType.SUBSCRIBE, user, "*?{}", sourceDestination);
+		UserDestinationResult actual = this.resolver.resolveDestination(message);
+
+		assertThat(actual.getSourceDestination()).isEqualTo(sourceDestination);
+		assertThat(actual.getTargetDestinations()).containsExactly("/queue/foo-user%2A%3F%7B%7D");
+		assertThat(actual.getSubscribeDestination()).isEqualTo(sourceDestination);
+		assertThat(actual.getUser()).isEqualTo(user.getName());
+	}
+
+	@Test
+	public void handleSubscribeWithPatternCharsInSessionIdDoesNotReceiveOtherUserMessages() {
+		for (String sessionId : new String[] {"*", "**", "???", "{id}", "1*"}) {
+			TestSimpUser attacker = new TestSimpUser("eve");
+			attacker.addSessions(new TestSimpSession(sessionId));
+			given(this.registry.getUser("eve")).willReturn(attacker);
+
+			DefaultSubscriptionRegistry subscriptionRegistry = new DefaultSubscriptionRegistry();
+
+			// Victim "joe" (session "123") subscribes to his user destination
+			Message<?> message = createMessage(SimpMessageType.SUBSCRIBE, new TestPrincipal("joe"), "123", "/user/queue/foo");
+			Set<String> targets = this.resolver.resolveDestination(message).getTargetDestinations();
+			assertThat(targets).containsExactly("/queue/foo-user123");
+			subscriptionRegistry.registerSubscription(createSubscribeMessage("123", "sub0", targets.iterator().next()));
+
+			// Attacker "eve" subscribes with a session id that contains pattern chars
+			message = createMessage(SimpMessageType.SUBSCRIBE, new TestPrincipal("eve"), sessionId, "/user/queue/foo");
+			targets = this.resolver.resolveDestination(message).getTargetDestinations();
+			assertThat(targets).hasSize(1);
+			subscriptionRegistry.registerSubscription(createSubscribeMessage(sessionId, "sub1", targets.iterator().next()));
+
+			// Message to "joe" must reach only joe's session
+			message = createMessage(SimpMessageType.MESSAGE, null, null, "/user/joe/queue/foo");
+			targets = this.resolver.resolveDestination(message).getTargetDestinations();
+			assertThat(targets).containsExactly("/queue/foo-user123");
+			message = createMessage(SimpMessageType.MESSAGE, null, null, targets.iterator().next());
+			MultiValueMap<String, String> subscriptions = subscriptionRegistry.findSubscriptions(message);
+			assertThat(subscriptions).as("session id \"" + sessionId + "\"").containsOnlyKeys("123");
+
+			// Message to "eve" still reaches eve's own session
+			message = createMessage(SimpMessageType.MESSAGE, null, null, "/user/eve/queue/foo");
+			targets = this.resolver.resolveDestination(message).getTargetDestinations();
+			assertThat(targets).hasSize(1);
+			message = createMessage(SimpMessageType.MESSAGE, null, null, targets.iterator().next());
+			subscriptions = subscriptionRegistry.findSubscriptions(message);
+			assertThat(subscriptions).as("session id \"" + sessionId + "\"").containsOnlyKeys(sessionId);
+		}
 	}
 
 	@Test
@@ -248,6 +304,14 @@ public class DefaultUserDestinationResolverTests {
 		if (sessionId != null) {
 			headers.setSessionId(sessionId);
 		}
+		return MessageBuilder.withPayload(new byte[0]).setHeaders(headers).build();
+	}
+
+	private Message<?> createSubscribeMessage(String sessionId, String subscriptionId, String destination) {
+		SimpMessageHeaderAccessor headers = SimpMessageHeaderAccessor.create(SimpMessageType.SUBSCRIBE);
+		headers.setSessionId(sessionId);
+		headers.setSubscriptionId(subscriptionId);
+		headers.setDestination(destination);
 		return MessageBuilder.withPayload(new byte[0]).setHeaders(headers).build();
 	}
 
